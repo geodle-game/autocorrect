@@ -1,0 +1,41 @@
+name: download-data
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max samples to keep"
+        default: "20000"
+        required: false
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r scripts/requirements.txt
+
+      - name: Download sample
+        run: python scripts/download_data.py --limit ${{ inputs.limit }} --out data/text_sample.jsonl
+
+      - name: Report size
+        run: |
+          wc -l data/text_sample.jsonl
+          du -h data/text_sample.jsonl
+          head -c 300 data/text_sample.jsonl
+
+      - name: Commit data
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci@users.noreply.github.com"
+          git add data/text_sample.jsonl
+          git diff --cached --quiet || git commit -m "chore: update text sample (${{ inputs.limit }} rows)"
+          git push
