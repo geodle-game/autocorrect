@@ -24,7 +24,7 @@ jobs:
         run: pip install -r scripts/requirements.txt
 
       - name: Build dataset
-        run: python train/build_dataset.py --max-masked 50000 --out train/data.jsonl
+        run: python train/build_dataset.py --max-tuples 50000 --out train/data.jsonl
 
       - name: Train
         run: python train/train_base.py --data train/data.jsonl --epochs ${{ inputs.epochs }}
