@@ -11,8 +11,11 @@ distractor = what was there BEFORE (the mistake)
 Writes data/edits.jsonl. No API key needed, but a descriptive UA is required
 or Wikimedia returns 403/429.
 
+Rate-limit strategy: never crash on 429. Sleep and retry up to 10 times per
+call. If a single call still fails, skip that candidate and keep going.
+
 Usage:
-    python scripts/scrape_edits.py --limit 2000 --out data/edits.jsonl
+    python scripts/scrape_edits.py --limit 1000 --out data/edits.jsonl
 """
 import argparse
 import html
@@ -27,7 +30,7 @@ import requests
 API = "https://en.wikipedia.org/w/api.php"
 UA = "autocorrect-core-edits/0.1 (https://github.com/geodle-game/autocorrect; contact@example.com)"
 MAX_BYTE_DELTA = 50        # small edits only; word-level fixes, not rewrites
-SLEEP = 0.15               # be polite to the API
+SLEEP = 0.3                # between compare calls; ~120-180 req/min, under 200 cap
 MIN_CTX_WORDS = 2          # need context on both sides to be useful
 
 RE_TAG = re.compile(r"<[^>]+>")
@@ -37,14 +40,26 @@ RE_WORD = re.compile(r"[A-Za-z']+")
 
 def api_get(params: dict) -> dict:
     params = {**params, "format": "json", "formatversion": "2"}
-    for attempt in range(3):
-        r = requests.get(API, params=params, headers={"User-Agent": UA}, timeout=30)
+    for attempt in range(10):
+        try:
+            r = requests.get(API, params=params, headers={"User-Agent": UA}, timeout=30)
+        except requests.RequestException as e:
+            print(f"  network error: {e}, retry {attempt+1}", flush=True)
+            time.sleep(5 * (attempt + 1))
+            continue
         if r.status_code == 429:
-            time.sleep(2 * (attempt + 1))
+            wait = int(r.headers.get("Retry-After", 15 * (attempt + 1)))
+            wait = min(wait, 180)
+            print(f"  429, sleeping {wait}s (attempt {attempt+1})", flush=True)
+            time.sleep(wait)
+            continue
+        if r.status_code >= 500:
+            print(f"  {r.status_code}, retry {attempt+1}", flush=True)
+            time.sleep(5 * (attempt + 1))
             continue
         r.raise_for_status()
         return r.json()
-    raise RuntimeError("API throttled after 3 retries")
+    return {"__error__": "throttled"}
 
 
 def get_candidates(limit: int):
@@ -63,6 +78,9 @@ def get_candidates(limit: int):
             **rc_continue,
         }
         data = api_get(params)
+        if "__error__" in data:
+            print("  recentchanges throttled, stopping candidate fetch", flush=True)
+            return
         for rc in data.get("query", {}).get("recentchanges", []):
             old, new = rc.get("old_rev_id"), rc.get("revid")
             delta = abs(rc.get("newlen", 0) - rc.get("oldlen", 0))
@@ -80,6 +98,7 @@ def get_candidates(limit: int):
         if "continue" not in data:
             return
         rc_continue = data["continue"]
+        time.sleep(SLEEP)
 
 
 def get_diff(old: int, new: int) -> str:
@@ -89,15 +108,15 @@ def get_diff(old: int, new: int) -> str:
         "torev": new,
         "prop": "diff",
     })
-    body = data.get("compare", {}).get("*", "")
-    return body
+    if "__error__" in data:
+        raise RuntimeError("compare call throttled")
+    return data.get("compare", {}).get("*", "")
 
 
 def parse_diff(diff_html: str):
     """Extract (prev, before, after, next) from an inline MediaWiki diff.
 
-    MediaWiki inline diffs wrap removed text in <del> and added text in <ins>.
-    We only handle the simple case: one deletion and one insertion, short,
+    Only handles the simple case: exactly one <del> and one <ins>, each short,
     word-level. Anything messier is skipped.
     """
     dels = re.findall(r"<del[^>]*>(.*?)</del>", diff_html, re.DOTALL)
@@ -110,14 +129,11 @@ def parse_diff(diff_html: str):
         return None
     if len(before.split()) > 3 or len(after.split()) > 3:
         return None
-    # we need the surrounding context; the diff fragment alone has none,
-    # so grab the visible text around the <ins>/<del> tags
     text = html.unescape(RE_TAG.sub(" ", diff_html))
     text = RE_MULTI_WS.sub(" ", text)
     words = RE_WORD.findall(text)
     if len(words) < MIN_CTX_WORDS * 2:
         return None
-    # find the first occurrence of `after` (or `before`) to split context
     idx = text.find(after) if after in text else text.find(before)
     if idx < 0:
         return None
@@ -128,7 +144,7 @@ def parse_diff(diff_html: str):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=2000)
+    ap.add_argument("--limit", type=int, default=1000)
     ap.add_argument("--out", default="data/edits.jsonl")
     args = ap.parse_args()
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
@@ -136,12 +152,13 @@ def main() -> int:
     kept = 0
     seen = 0
     with open(args.out, "w", encoding="utf-8") as f:
-        for cand in get_candidates(args.limit * 5):  # overfetch, many will be skipped
+        for cand in get_candidates(args.limit * 5):
             seen += 1
             try:
                 diff = get_diff(cand["old"], cand["new"])
             except Exception as e:
                 print(f"  skip {cand['title']}: {e}", flush=True)
+                time.sleep(SLEEP)
                 continue
             parsed = parse_diff(diff)
             if not parsed:
@@ -156,6 +173,7 @@ def main() -> int:
                 "type": "edit",
                 "source_title": cand["title"],
             }, ensure_ascii=False) + "\n")
+            f.flush()
             kept += 1
             if kept % 100 == 0:
                 print(f"kept {kept} / seen {seen}", flush=True)
