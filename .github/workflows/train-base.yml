@@ -1,0 +1,20 @@
+name: train-base
+on:
+  workflow_dispatch:
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r train/requirements.txt
+      - run: python train/build_dataset.py
+      - run: python train/train_base.py
+      - name: Commit weights
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci@users.noreply.github.com"
+          git add weights.json
+          git diff --cached --quiet || git commit -m "chore: update base weights"
+          git push
