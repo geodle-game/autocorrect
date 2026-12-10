@@ -1,20 +1,43 @@
 name: train-base
 on:
   workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Training epochs"
+        default: "5"
+        required: false
 jobs:
   train:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - run: pip install -r train/requirements.txt
-      - run: python train/build_dataset.py
-      - run: python train/train_base.py
-      - name: Commit weights
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r scripts/requirements.txt
+
+      - name: Build dataset
+        run: python train/build_dataset.py --max-masked 50000 --out train/data.jsonl
+
+      - name: Train
+        run: python train/train_base.py --data train/data.jsonl --epochs ${{ inputs.epochs }}
+
+      - name: Report
+        run: |
+          ls -lh weights.json vocab.json train/data.jsonl
+          python -c "import json; w=json.load(open('weights.json')); print('params:', len(w['E'])*len(w['E'][0]))"
+
+      - name: Commit artifacts
         run: |
           git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
-          git add weights.json
-          git diff --cached --quiet || git commit -m "chore: update base weights"
+          git add weights.json vocab.json train/data.jsonl
+          git diff --cached --quiet || git commit -m "chore: retrain base (${{ inputs.epochs }} epochs)"
           git push
