@@ -23,19 +23,24 @@ jobs:
       - name: Install deps
         run: pip install -r scripts/requirements.txt
 
-      - name: Download sample
-        run: python scripts/download_data.py --limit ${{ inputs.limit }} --out data/text_sample.jsonl
+      - name: Clean stale data dir
+        run: rm -rf data/text_sample.jsonl
 
-      - name: Report size
+      - name: Download sample
+        run: python scripts/download_data.py --limit ${{ inputs.limit }} --outdir data --max-mb 92
+
+      - name: Report sizes
         run: |
-          wc -l data/text_sample.jsonl
-          du -h data/text_sample.jsonl
-          head -c 300 data/text_sample.jsonl
+          ls -lh data/text_sample_*.jsonl
+          echo "---"
+          wc -l data/text_sample_*.jsonl
+          echo "---"
+          head -c 300 data/text_sample_00.jsonl
 
       - name: Commit data
         run: |
           git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
-          git add data/text_sample.jsonl
-          git diff --cached --quiet || git commit -m "chore: update text sample (${{ inputs.limit }} rows)"
+          git add data/text_sample_*.jsonl
+          git diff --cached --quiet || git commit -m "chore: update text sample (${{ inputs.limit }} rows, split)"
           git push
