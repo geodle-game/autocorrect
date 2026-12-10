@@ -1,5 +1,3 @@
 /tmp/
 __pycache__/
 *.pyc
-data/*.jsonl
-!data/.gitkeep
