@@ -1,23 +1,47 @@
 name: scrape-wikipedia
 on:
   workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max articles to keep"
+        default: "20000"
+        required: false
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+          cache: pip
+
       - name: Install deps
-        run: pip install wiki-dump-extractor
-      - name: Run scraper
-        run: python scripts/scrape_wiki.py
+        run: pip install -r scripts/requirements.txt
+
+      - name: Cache dump block
+        uses: actions/cache@v4
+        with:
+          path: /tmp/enwiki-block.xml.bz2
+          key: enwiki-multistream1-v1
+
+      - name: Scrape and clean
+        run: python scripts/scrape_wiki.py --limit ${{ inputs.limit }} --out data/wiki_sample.jsonl
+
+      - name: Report size
+        run: |
+          wc -l data/wiki_sample.jsonl
+          du -h data/wiki_sample.jsonl
+          head -c 400 data/wiki_sample.jsonl
+
       - name: Commit data
         run: |
           git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
-          git add data/
-          git diff --cached --quiet || git commit -m "chore: update wiki sample"
+          git add data/wiki_sample.jsonl
+          git diff --cached --quiet || git commit -m "chore: update wiki sample (${{ inputs.limit }} pages)"
           git push
