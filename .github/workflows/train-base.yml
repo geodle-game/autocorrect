@@ -1,41 +1,121 @@
-name: ping-training
+name: train-base
 on:
   workflow_dispatch:
     inputs:
-      stage:
-        description: "build-and-train or train-only"
-        required: true
-        default: "build-and-train"
-        type: choice
-        options:
-          - build-and-train
-          - train-only
-      seed:
-        description: "Seed for the next round"
-        default: "1"
-        required: false
       epochs:
-        description: "Epochs for the next round"
+        description: "Training epochs"
         default: "20"
         required: false
       max_tuples:
-        description: "Max tuples for the next round (0 = train-only)"
+        description: "Max tuples to build (0 = skip rebuild)"
         default: "50000"
         required: false
+      seed:
+        description: "Dataset seed (different seed = different mask positions/distractors)"
+        default: "1"
+        required: false
       force_refresh:
-        description: "Force dataset rebuild next round"
+        description: "Force dataset rebuild, ignore cache"
         default: "false"
         type: choice
         options: ["false", "true"]
+      chain:
+        description: "Chain ping-training after success"
+        default: "true"
+        type: choice
+        options: ["true", "false"]
 permissions:
   actions: write
   contents: write
 
 jobs:
-  dispatch:
+  train:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Dispatch train-base
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r scripts/requirements.txt
+
+      - name: Restore cached dataset
+        id: cache-dataset
+        if: inputs.force_refresh != 'true'
+        uses: actions/cache@v4
+        with:
+          path: train/data.jsonl
+          key: dataset-seed${{ inputs.seed }}-n${{ inputs.max_tuples }}
+
+      - name: Build dataset
+        if: inputs.max_tuples != '0' && (inputs.force_refresh == 'true' || steps.cache-dataset.outputs.cache-hit != 'true')
+        run: |
+          python train/build_dataset.py \
+            --max-tuples ${{ inputs.max_tuples }} \
+            --seed ${{ inputs.seed }} \
+            --out train/data.jsonl
+
+      - name: Dataset present
+        run: |
+          if [ ! -f train/data.jsonl ]; then
+            echo "ERROR: no train/data.jsonl (build skipped and no cache)" >&2
+            exit 1
+          fi
+          wc -l train/data.jsonl
+          du -h train/data.jsonl
+
+      - name: Restore cached weights
+        id: cache-weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            weights.json
+            vocab.json
+          key: weights-${{ github.run_id }}
+          restore-keys: |
+            weights-
+
+      - name: Train
+        run: |
+          python train/train_base.py \
+            --data train/data.jsonl \
+            --epochs ${{ inputs.epochs }} \
+            --resample-every 5 \
+            --out-weights weights.json \
+            --out-vocab vocab.json
+
+      - name: Report
+        run: |
+          ls -lh weights.json vocab.json train/data.jsonl
+          python -c "import json; w=json.load(open('weights.json')); print('params:', len(w['E'])*len(w['E'][0]))"
+
+      - name: Commit artifacts
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci@users.noreply.github.com"
+          git add weights.json vocab.json
+          git diff --cached --quiet || git commit -m "chore: retrain base (seed=${{ inputs.seed }}, epochs=${{ inputs.epochs }})"
+          git push
+
+      - name: Decide refresh for next round
+        id: next
+        run: |
+          NEXT_SEED=$(( ${{ inputs.seed }} + 1 ))
+          NEXT_EPOCHS=20
+          NEXT_MAX_TUPLES=50000
+          if [ $(( NEXT_SEED % 3 )) -eq 0 ]; then FORCE=true; else FORCE=false; fi
+          if [ $(( NEXT_SEED % 4 )) -eq 0 ]; then NEXT_EPOCHS=10; NEXT_MAX_TUPLES=0; fi
+          echo "next_seed=$NEXT_SEED" >> "$GITHUB_OUTPUT"
+          echo "next_epochs=$NEXT_EPOCHS" >> "$GITHUB_OUTPUT"
+          echo "next_max_tuples=$NEXT_MAX_TUPLES" >> "$GITHUB_OUTPUT"
+          echo "next_force_refresh=$FORCE" >> "$GITHUB_OUTPUT"
+
+      - name: Chain next round
+        if: success() && inputs.chain == 'true'
         uses: actions/github-script@v7
         with:
           github-token: ${{ github.token }}
@@ -43,14 +123,14 @@ jobs:
             const res = await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              workflow_id: 'train-base.yml',
+              workflow_id: 'ping-training.yml',
               ref: context.ref,
               inputs: {
-                epochs: '${{ inputs.epochs }}',
-                max_tuples: '${{ inputs.max_tuples }}',
-                seed: '${{ inputs.seed }}',
-                force_refresh: '${{ inputs.force_refresh }}',
-                chain: 'true',
+                stage: '${{ steps.next.outputs.next_max_tuples }}' === '0' ? 'train-only' : 'build-and-train',
+                seed: '${{ steps.next.outputs.next_seed }}',
+                epochs: '${{ steps.next.outputs.next_epochs }}',
+                max_tuples: '${{ steps.next.outputs.next_max_tuples }}',
+                force_refresh: '${{ steps.next.outputs.next_force_refresh }}',
               },
             });
-            core.info(`dispatched train-base (stage=${{ inputs.stage }}, seed=${{ inputs.seed }}), status ${res.status}`);
+            core.info(`dispatched ping-training (seed ${{ steps.next.outputs.next_seed }}), status ${res.status}`);
