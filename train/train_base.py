@@ -1,11 +1,12 @@
 """Train the small context encoder with the masked-slot objective.
 
-Adds:
-  - dev split (10%) never trained on, reported every epoch
-  - resample every N epochs from a rebuilt tuple generator (same corpus,
-    different mask positions and distractors) to prevent memorization
+Features:
+  - dev split (10%) never trained on, reported every epoch (overfit signal)
+  - resample every N epochs (new mask positions/distractors from --data)
+  - warm start from prior weights.json + vocab.json if present, so chained
+    rounds continue learning instead of resetting the embedding table
 
-Writes: weights.json (embed table) and vocab.json (top-vocab word -> id map).
+Writes: weights.json (embed table) and vocab.json (word -> id map).
 
 Usage:
     python train/train_base.py --epochs 20 --resample-every 5
@@ -13,7 +14,6 @@ Usage:
 import argparse
 import json
 import os
-import random
 import sys
 from collections import Counter
 
@@ -114,8 +114,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="train/data.jsonl")
     ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--resample-every", type=int, default=5,
-                    help="0 disables resampling; N>0 re-loads --data every N epochs")
+    ap.add_argument("--resample-every", type=int, default=5)
     ap.add_argument("--out-weights", default="weights.json")
     ap.add_argument("--out-vocab", default="vocab.json")
     args = ap.parse_args()
@@ -125,20 +124,39 @@ def main() -> int:
         print("ERROR: no training tuples", file=sys.stderr)
         return 1
 
+    # --- vocab: prefer prior vocab so token ids stay stable across rounds ---
+    if os.path.exists(args.out_vocab):
+        try:
+            vocab = json.load(open(args.out_vocab))
+            print(f"loaded prior vocab ({len(vocab)} words)", flush=True)
+        except Exception as e:
+            print(f"could not load prior vocab ({e}), building fresh", flush=True)
+            vocab = build_vocab(tuples)
+    else:
+        vocab = build_vocab(tuples)
+
     rng = np.random.default_rng(0)
     rng_shuffle = np.random.default_rng(1)
     perm = rng_shuffle.permutation(len(tuples))
     dev_n = int(len(tuples) * DEV_FRAC)
     dev_set = [tuples[i] for i in perm[:dev_n]]
     train_set = [tuples[i] for i in perm[dev_n:]]
-
-    vocab = build_vocab(tuples)
     print(f"train: {len(train_set)}, dev: {len(dev_set)}, vocab: {len(vocab)}", flush=True)
 
+    # --- embeddings: warm start from prior weights if present ---
     E = rng.normal(0, 0.1, (VOCAB_SIZE * 2, EMBED_DIM)).astype(np.float32)
+    if os.path.exists(args.out_weights):
+        try:
+            prior = json.load(open(args.out_weights))
+            if prior.get("embed_dim") == EMBED_DIM and prior.get("vocab_size") == VOCAB_SIZE:
+                E = np.array(prior["E"], dtype=np.float32)
+                print(f"warm start from {args.out_weights}", flush=True)
+            else:
+                print("weights.json dims mismatch, cold start", flush=True)
+        except Exception as e:
+            print(f"could not load prior weights ({e}), cold start", flush=True)
 
     for epoch in range(args.epochs):
-        # resample: reload and re-split every N epochs
         if epoch > 0 and args.resample_every > 0 and epoch % args.resample_every == 0:
             print(f"--- resampling at epoch {epoch+1} ---", flush=True)
             tuples = load_tuples(args.data)
