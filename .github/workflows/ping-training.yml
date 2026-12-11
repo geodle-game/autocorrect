@@ -1,0 +1,49 @@
+name: ping-training
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Which stage to trigger next"
+        required: true
+        default: "build-and-train"
+        type: choice
+        options:
+          - build-and-train
+          - train-only
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build-and-train
+        if: inputs.stage == 'build-and-train'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const res = await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'train-base.yml',
+              ref: context.ref,
+              inputs: { epochs: '20', max_tuples: '50000', seed: '1' },
+            });
+            core.info(`dispatched train-base (build+train), status ${res.status}`);
+
+      - name: Train-only
+        if: inputs.stage == 'train-only'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const res = await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'train-base.yml',
+              ref: context.ref,
+              inputs: { epochs: '10', max_tuples: '0', seed: '2' },
+            });
+            core.info(`dispatched train-base (train only), status ${res.status}`);
