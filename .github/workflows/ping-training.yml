@@ -10,6 +10,10 @@ on:
         options:
           - build-and-train
           - train-only
+      seed:
+        description: "Seed for the next build round"
+        default: "1"
+        required: false
 permissions:
   actions: write
   contents: write
@@ -18,7 +22,7 @@ jobs:
   dispatch:
     runs-on: ubuntu-latest
     steps:
-      - name: Build-and-train
+      - name: Dispatch build-and-train
         if: inputs.stage == 'build-and-train'
         uses: actions/github-script@v7
         with:
@@ -29,11 +33,16 @@ jobs:
               repo: context.repo.repo,
               workflow_id: 'train-base.yml',
               ref: context.ref,
-              inputs: { epochs: '20', max_tuples: '50000', seed: '1' },
+              inputs: {
+                epochs: '20',
+                max_tuples: '50000',
+                seed: '${{ inputs.seed }}',
+                chain: 'true',
+              },
             });
-            core.info(`dispatched train-base (build+train), status ${res.status}`);
+            core.info(`dispatched train-base (build+train, seed ${{ inputs.seed }}), status ${res.status}`);
 
-      - name: Train-only
+      - name: Dispatch train-only
         if: inputs.stage == 'train-only'
         uses: actions/github-script@v7
         with:
@@ -44,6 +53,11 @@ jobs:
               repo: context.repo.repo,
               workflow_id: 'train-base.yml',
               ref: context.ref,
-              inputs: { epochs: '10', max_tuples: '0', seed: '2' },
+              inputs: {
+                epochs: '10',
+                max_tuples: '0',
+                seed: '${{ inputs.seed }}',
+                chain: 'true',
+              },
             });
-            core.info(`dispatched train-base (train only), status ${res.status}`);
+            core.info(`dispatched train-base (train-only, seed ${{ inputs.seed }}), status ${res.status}`);
