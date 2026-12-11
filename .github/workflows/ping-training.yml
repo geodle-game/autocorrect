@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: "Which stage to trigger next"
+        description: "build-and-train or train-only"
         required: true
         default: "build-and-train"
         type: choice
@@ -11,9 +11,22 @@ on:
           - build-and-train
           - train-only
       seed:
-        description: "Seed for the next build round"
+        description: "Seed for the next round"
         default: "1"
         required: false
+      epochs:
+        description: "Epochs for the next round"
+        default: "20"
+        required: false
+      max_tuples:
+        description: "Max tuples for the next round (0 = train-only)"
+        default: "50000"
+        required: false
+      force_refresh:
+        description: "Force dataset rebuild next round"
+        default: "false"
+        type: choice
+        options: ["false", "true"]
 permissions:
   actions: write
   contents: write
@@ -22,8 +35,7 @@ jobs:
   dispatch:
     runs-on: ubuntu-latest
     steps:
-      - name: Dispatch build-and-train
-        if: inputs.stage == 'build-and-train'
+      - name: Dispatch train-base
         uses: actions/github-script@v7
         with:
           github-token: ${{ github.token }}
@@ -34,30 +46,11 @@ jobs:
               workflow_id: 'train-base.yml',
               ref: context.ref,
               inputs: {
-                epochs: '20',
-                max_tuples: '50000',
+                epochs: '${{ inputs.epochs }}',
+                max_tuples: '${{ inputs.max_tuples }}',
                 seed: '${{ inputs.seed }}',
+                force_refresh: '${{ inputs.force_refresh }}',
                 chain: 'true',
               },
             });
-            core.info(`dispatched train-base (build+train, seed ${{ inputs.seed }}), status ${res.status}`);
-
-      - name: Dispatch train-only
-        if: inputs.stage == 'train-only'
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ github.token }}
-          script: |
-            const res = await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'train-base.yml',
-              ref: context.ref,
-              inputs: {
-                epochs: '10',
-                max_tuples: '0',
-                seed: '${{ inputs.seed }}',
-                chain: 'true',
-              },
-            });
-            core.info(`dispatched train-base (train-only, seed ${{ inputs.seed }}), status ${res.status}`);
+            core.info(`dispatched train-base (stage=${{ inputs.stage }}, seed=${{ inputs.seed }}), status ${res.status}`);
