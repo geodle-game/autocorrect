@@ -1,0 +1,53 @@
+name: export-cooc
+on:
+  workflow_dispatch:
+    inputs:
+      max_words:
+        description: "Top-N frequent words to export as cooc keys"
+        default: "4096"
+        required: false
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Restore cached cooc.json
+        id: cache-cooc
+        uses: actions/cache@v4
+        with:
+          path: cooc.json
+          key: cooc-v1-n${{ inputs.max_words }}
+
+      - name: Export cooc
+        if: steps.cache-cooc.outputs.cache-hit != 'true'
+        run: |
+          python train/export_cooc.py \
+            --clean-glob "data/text_sample_*.jsonl" \
+            --max-words ${{ inputs.max_words }} \
+            --out cooc.json
+
+      - name: Copy artifacts into web
+        run: |
+          mkdir -p web
+          for f in weights.json vocab.json cooc.json; do
+            if [ -f "$f" ]; then cp "$f" "web/$f"; else echo "missing $f" >&2; fi
+          done
+          ls -lh web/weights.json web/vocab.json web/cooc.json
+
+      - name: Commit
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci@users.noreply.github.com"
+          git add cooc.json web/weights.json web/vocab.json web/cooc.json
+          git diff --cached --quiet || git commit -m "chore: export cooc + stage web artifacts"
+          git push
