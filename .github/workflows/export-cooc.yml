@@ -36,18 +36,18 @@ jobs:
             --max-words ${{ inputs.max_words }} \
             --out cooc.json
 
-      - name: Copy artifacts into web
+      - name: Copy artifacts into docs
         run: |
-          mkdir -p web
+          mkdir -p docs
           for f in weights.json vocab.json cooc.json; do
-            if [ -f "$f" ]; then cp "$f" "web/$f"; else echo "missing $f" >&2; fi
+            if [ -f "$f" ]; then cp "$f" "docs/$f"; else echo "missing $f" >&2; fi
           done
-          ls -lh web/weights.json web/vocab.json web/cooc.json
+          ls -lh docs/weights.json docs/vocab.json docs/cooc.json
 
       - name: Commit
         run: |
           git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
-          git add cooc.json web/weights.json web/vocab.json web/cooc.json
-          git diff --cached --quiet || git commit -m "chore: export cooc + stage web artifacts"
+          git add cooc.json docs/weights.json docs/vocab.json docs/cooc.json
+          git diff --cached --quiet || git commit -m "chore: export cooc + stage docs artifacts"
           git push
