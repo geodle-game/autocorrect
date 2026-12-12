@@ -1,5 +1,5 @@
-// web/app.js — wires correct.js into the test harness.
-import { loadModel, scoreCorrection } from "../src/correct.js";
+// docs/app.js — harness. Loads ./correct.js and the three JSONs in the same folder.
+import { loadModel, scoreCorrection } from "./correct.js";
 
 const editor = document.getElementById("editor");
 const toggle = document.getElementById("toggle");
@@ -15,17 +15,17 @@ function log(line, cls = "") {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-let model = null;
-let lastSuggestion = null;    // { word, start, end, original }
-let suppressed = new Set();   // words rejected in this session
+let modelReady = false;
+let lastSuggestion = null;
+const suppressed = new Set();
 
 try {
-  const info = await loadModel("../weights.json", "../vocab.json", "../cooc.json");
+  const info = await loadModel("./weights.json", "./vocab.json", "./cooc.json");
   status.textContent = `loaded — ${info.params.toLocaleString()} params, ${info.vocab} vocab, ${info.cooc} cooc keys`;
   log(`[init] model loaded (${info.params} params)`);
-  model = true;
+  modelReady = true;
 } catch (e) {
-  status.textContent = "model load failed — see log";
+  status.textContent = "model load failed — open console";
   log(`[init] ${e.message}`);
 }
 
@@ -45,15 +45,13 @@ function wordAt(text, caret) {
   return { word: text.slice(start, end), start, end };
 }
 
-// Run on phrase boundary: space or punctuation
 editor.addEventListener("input", () => {
-  if (!toggle.checked || !model) return;
+  if (!toggle.checked || !modelReady) return;
   const text = editor.value;
   const caret = editor.selectionStart;
   const boundary = caret > 0 ? text[caret - 1] : "";
   if (!/[ .,!?;:]/.test(boundary)) return;
 
-  // find the word that just ended
   const w = wordAt(text, caret - 1);
   if (!w || w.word.length < 2) return;
   if (suppressed.has(w.word.toLowerCase())) return;
@@ -61,25 +59,21 @@ editor.addEventListener("input", () => {
   const [prev, next] = getPrevNext(text, w.start, w.end);
   const result = scoreCorrection(prev, w.word, next);
   if (!result || !result.suggestion) {
-    lastSuggestionEl.textContent = `"${w.word}" → no suggestion (typed=${result?.typedScore?.toFixed(2) ?? "?"})`;
+    lastSuggestionEl.textContent =
+      `"${w.word}" → no suggestion (typed=${result?.typedScore?.toFixed(2) ?? "?"})`;
+    lastSuggestion = null;
     return;
   }
 
   lastSuggestion = {
     original: w.word, suggestion: result.suggestion,
-    start: w.start, end: w.end,
-    confidence: result.confidence,
+    start: w.start, end: w.end, confidence: result.confidence,
   };
   lastSuggestionEl.textContent =
-    `"${w.word}" → "${result.suggestion}" (conf ${result.confidence.toFixed(2)})`;
-
-  // highlight the word so you can see what it would change
+    `"${w.word}" → "${result.suggestion}" (conf ${result.confidence.toFixed(2)}) — Enter accept / Esc reject`;
   editor.setSelectionRange(w.start, w.end);
 });
 
-// Accept / reject on a key:
-//   Enter = accept suggestion
-//   Esc   = reject suggestion (suppress this word for the session)
 editor.addEventListener("keydown", (e) => {
   if (!lastSuggestion) return;
   if (e.key === "Enter") {
@@ -93,7 +87,7 @@ editor.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape") {
     e.preventDefault();
     suppressed.add(lastSuggestion.original.toLowerCase());
-    log(`[reject] "${lastSuggestion.original}" (suppressed for session)`, "rejected");
+    log(`[reject] "${lastSuggestion.original}" (suppressed this session)`, "rejected");
     lastSuggestion = null;
     lastSuggestionEl.textContent = "";
   }
@@ -105,8 +99,7 @@ toggle.addEventListener("change", () => {
 });
 
 document.getElementById("export").addEventListener("click", () => {
-  const text = logEl.textContent;
-  const blob = new Blob([text], { type: "text/plain" });
+  const blob = new Blob([logEl.textContent], { type: "text/plain" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `session-${Date.now()}.log`;
