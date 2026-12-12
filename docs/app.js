@@ -1,4 +1,4 @@
-// docs/app.js — harness. Loads ./correct.js and the three JSONs in the same folder.
+// docs/app.js — harness. Sentence-boundary-only suggestions, three real buttons.
 import { loadModel, scoreCorrection } from "./correct.js";
 
 const editor = document.getElementById("editor");
@@ -16,8 +16,8 @@ function log(line, cls = "") {
 }
 
 let modelReady = false;
-let lastSuggestion = null;
-const suppressed = new Set();
+let pending = null;            // { original, suggestion, start, end, confidence }
+const suppressed = new Set();  // words rejected this session
 
 try {
   const info = await loadModel("./weights.json", "./vocab.json", "./cooc.json");
@@ -29,68 +29,125 @@ try {
   log(`[init] ${e.message}`);
 }
 
-function getPrevNext(text, wordStart, wordEnd) {
-  const before = text.slice(0, wordStart).trim();
-  const after = text.slice(wordEnd).trim();
-  const prevWords = before.split(/\s+/).filter(Boolean).slice(-6).join(" ");
-  const nextWords = after.split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
-  return [prevWords, nextWords];
+// Find the sentence that just ended before `endIndex`.
+// Returns { text, startIndex, endIndex } or null.
+function sentenceJustEnded(text, caret) {
+  const justTyped = caret > 0 ? text[caret - 1] : "";
+  if (!/[.!?]/.test(justTyped)) return null;
+  // need at least one word before the punctuation
+  const before = text.slice(0, caret - 1).trimEnd();
+  if (before.length === 0) return null;
+  // find the start of this sentence: last . ! ? before `before`
+  let start = 0;
+  for (let i = before.length - 1; i >= 0; i--) {
+    if (/[.!?]/.test(before[i])) { start = i + 1; break; }
+  }
+  const sentence = before.slice(start).trim();
+  if (sentence.split(/\s+/).length < 2) return null;
+  return { text: sentence, startIndex: start, endIndex: caret - 1 };
 }
 
-function wordAt(text, caret) {
-  let start = caret, end = caret;
-  while (start > 0 && /[A-Za-z']/.test(text[start - 1])) start--;
-  while (end < text.length && /[A-Za-z']/.test(text[end])) end++;
-  if (start === end) return null;
-  return { word: text.slice(start, end), start, end };
+function wordsOf(sentence) {
+  return sentence.split(/\s+/).filter(Boolean);
 }
 
-editor.addEventListener("input", () => {
-  if (!toggle.checked || !modelReady) return;
+function findTargetWord(text, sentenceStart, sentenceEnd) {
+  // pick the last non-trivial word in the sentence as the correction target
+  const w = wordsOf(text);
+  if (w.length === 0) return null;
+  const last = w[w.length - 1].replace(/[^A-Za-z']/g, "");
+  if (last.length < 3) return null;
+  const idx = text.lastIndexOf(last);
+  if (idx < 0) return null;
+  return { word: last, start: sentenceStart + idx, end: sentenceStart + idx + last.length };
+}
+
+function contextAround(sentence, word) {
+  const words = wordsOf(sentence);
+  const wi = words.findIndex(x => x.replace(/[^A-Za-z']/g, "") === word);
+  if (wi < 0) return ["", ""];
+  const prev = words.slice(Math.max(0, wi - 6), wi).join(" ");
+  const next = words.slice(wi + 1, wi + 7).join(" ");
+  return [prev, next];
+}
+
+function clearSuggestionRow() {
+  lastSuggestionEl.textContent = "";
+  pending = null;
+}
+
+function renderSuggestion(original, suggestion, confidence, reason) {
+  lastSuggestionEl.textContent = "";
+  const label = document.createElement("span");
+  label.textContent = `"${original}" → "${suggestion}" (conf ${confidence.toFixed(2)}, ${reason}) `;
+  lastSuggestionEl.appendChild(label);
+
+  const accept = document.createElement("button");
+  accept.textContent = "Accept";
+  accept.onclick = () => acceptPending();
+
+  const ignore = document.createElement("button");
+  ignore.textContent = "Ignore";
+  ignore.onclick = () => { log(`[ignore] "${original}"`, "rejected"); clearSuggestionRow(); };
+
+  const regen = document.createElement("button");
+  regen.textContent = "Regenerate";
+  regen.onclick = () => regeneratePending();
+
+  lastSuggestionEl.appendChild(accept);
+  lastSuggestionEl.appendChild(ignore);
+  lastSuggestionEl.appendChild(regen);
+}
+
+function acceptPending() {
+  if (!pending) return;
+  const { original, suggestion, start, end, confidence } = pending;
+  editor.value = editor.value.slice(0, start) + suggestion + editor.value.slice(end);
+  editor.setSelectionRange(start + suggestion.length, start + suggestion.length);
+  log(`[accept] "${original}" → "${suggestion}" (conf ${confidence.toFixed(2)})`, "accepted");
+  clearSuggestionRow();
+}
+
+function regeneratePending() {
+  if (!pending) return;
+  const { original, start, end } = pending;
+  // negative signal: this suggestion was rejected, suppress for session
+  suppressed.add(original.toLowerCase());
+  log(`[regenerate] "${original}" — negative signal, suppressed this session`, "rejected");
+  // re-run the gate; the suppressed word will be skipped
+  clearSuggestionRow();
+  runCheckOnCaret();
+}
+
+function runCheckOnCaret() {
+  if (!modelReady || !toggle.checked) return;
   const text = editor.value;
   const caret = editor.selectionStart;
-  const boundary = caret > 0 ? text[caret - 1] : "";
-  if (!/[ .,!?;:]/.test(boundary)) return;
+  const sent = sentenceJustEnded(text, caret);
+  if (!sent) return;
 
-  const w = wordAt(text, caret - 1);
-  if (!w || w.word.length < 2) return;
-  if (suppressed.has(w.word.toLowerCase())) return;
+  const target = findTargetWord(sent.text, sent.startIndex, sent.endIndex);
+  if (!target) return;
+  if (suppressed.has(target.word.toLowerCase())) return;
 
-  const [prev, next] = getPrevNext(text, w.start, w.end);
-  const result = scoreCorrection(prev, w.word, next);
+  const [prev, next] = contextAround(sent.text, target.word);
+  const result = scoreCorrection(prev, target.word, next);
   if (!result || !result.suggestion) {
-    lastSuggestionEl.textContent =
-      `"${w.word}" → no suggestion (typed=${result?.typedScore?.toFixed(2) ?? "?"})`;
-    lastSuggestion = null;
     return;
   }
-
-  lastSuggestion = {
-    original: w.word, suggestion: result.suggestion,
-    start: w.start, end: w.end, confidence: result.confidence,
+  pending = {
+    original: target.word,
+    suggestion: result.suggestion,
+    start: target.start,
+    end: target.end,
+    confidence: result.confidence,
   };
-  lastSuggestionEl.textContent =
-    `"${w.word}" → "${result.suggestion}" (conf ${result.confidence.toFixed(2)}) — Enter accept / Esc reject`;
-  editor.setSelectionRange(w.start, w.end);
-});
+  renderSuggestion(target.word, result.suggestion, result.confidence, result.reason);
+}
 
-editor.addEventListener("keydown", (e) => {
-  if (!lastSuggestion) return;
-  if (e.key === "Enter") {
-    e.preventDefault();
-    const { start, end, suggestion, original, confidence } = lastSuggestion;
-    editor.value = editor.value.slice(0, start) + suggestion + editor.value.slice(end);
-    editor.setSelectionRange(start + suggestion.length, start + suggestion.length);
-    log(`[accept] "${original}" → "${suggestion}" (conf ${confidence.toFixed(2)})`, "accepted");
-    lastSuggestion = null;
-    lastSuggestionEl.textContent = "";
-  } else if (e.key === "Escape") {
-    e.preventDefault();
-    suppressed.add(lastSuggestion.original.toLowerCase());
-    log(`[reject] "${lastSuggestion.original}" (suppressed this session)`, "rejected");
-    lastSuggestion = null;
-    lastSuggestionEl.textContent = "";
-  }
+// Trigger: any input event, but only acts on a sentence-ending punctuation.
+editor.addEventListener("input", () => {
+  runCheckOnCaret();
 });
 
 toggle.addEventListener("change", () => {
