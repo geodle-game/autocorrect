@@ -1,15 +1,11 @@
-// src/correct.js — correction engine. Pure JS, no DOM.
-// Loads weights.json + vocab.json + cooc.json, generates candidates from
-// edit-distance and co-occurrence, scores them with the trained embeddings.
-
+// docs/correct.js — correction engine. Pure JS, no DOM.
 let WEIGHTS = null, VOCAB = null, COOC = null, VOCAB_IDS = null;
 
 export const EMBED_DIM = 16;
 export const VOCAB_SIZE = 4096;
-export const MARGIN = 0.2;
-const COOC_WEIGHT = 0.35;      // prior added to co-occurrence candidates
-const EDIT_WEIGHT = 0.10;      // prior added to edit-distance candidates
-const SCORE_THRESHOLD = 0.0;   // suggestion must beat typed word by this
+const COOC_WEIGHT = 0.35;
+const EDIT_WEIGHT = 0.10;
+const SCORE_THRESHOLD = 0.0;
 const MAX_CANDIDATES = 40;
 
 export function fnv1a(str) {
@@ -28,25 +24,41 @@ export function tokenId(word, vocab) {
 }
 
 export async function loadModel(weightsUrl, vocabUrl, coocUrl) {
-  const [wRes, vRes, cRes] = await Promise.all([
-    fetch(weightsUrl, { cache: "no-store" }),
-    fetch(vocabUrl, { cache: "no-store" }),
-    fetch(coocUrl, { cache: "no-store" }).catch(() => null),
-  ]);
-  if (!wRes.ok) throw new Error(`weights ${wRes.status}`);
-  if (!vRes.ok) throw new Error(`vocab ${vRes.status}`);
-  WEIGHTS = await wRes.json();
-  VOCAB = await vRes.json();
-  COOC = cRes && cRes.ok ? await cRes.json() : {};
+  async function getJSON(url, label) {
+    let res;
+    try {
+      res = await fetch(url, { cache: "no-store" });
+    } catch (e) {
+      throw new Error(`${label}: fetch failed (${e.message}) url=${url}`);
+    }
+    if (!res.ok) throw new Error(`${label}: HTTP ${res.status} url=${url}`);
+    const text = await res.text();
+    if (!text || text.length === 0) throw new Error(`${label}: empty body url=${url}`);
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw new Error(`${label}: JSON parse failed (${e.message}) first80=${text.slice(0, 80)}`);
+    }
+  }
+
+  WEIGHTS = await getJSON(weightsUrl, "weights");
+  VOCAB = await getJSON(vocabUrl, "vocab");
+
+  try {
+    COOC = await getJSON(coocUrl, "cooc");
+  } catch (e) {
+    console.warn("[cooc] falling back to empty:", e.message);
+    COOC = {};
+  }
+
   if (WEIGHTS.embed_dim !== EMBED_DIM || WEIGHTS.vocab_size !== VOCAB_SIZE) {
-    throw new Error("weights dims mismatch with correct.js");
+    throw new Error(`weights dims mismatch: got ${WEIGHTS.embed_dim}/${WEIGHTS.vocab_size}, expected ${EMBED_DIM}/${VOCAB_SIZE}`);
   }
   VOCAB_IDS = new Map(Object.entries(VOCAB).map(([w, id]) => [w, id]));
   return { params: WEIGHTS.E.length * EMBED_DIM, vocab: VOCAB_IDS.size, cooc: Object.keys(COOC).length };
 }
 
 function embedRow(id) {
-  // E is a flat array of length (VOCAB_SIZE*2)*EMBED_DIM
   const off = id * EMBED_DIM;
   const v = new Float32Array(EMBED_DIM);
   for (let i = 0; i < EMBED_DIM; i++) v[i] = WEIGHTS.E[off + i];
@@ -71,22 +83,6 @@ function dot(a, b) {
   return s;
 }
 
-function editDistance1Or2(word) {
-  // Cheap neighbour generation: all words in vocab within edit distance <= 2
-  // that share the first letter or length. Not exhaustive; fast enough for v1.
-  const w = word.toLowerCase();
-  const out = [];
-  for (const [cand] of VOCAB_IDS) {
-    if (cand === w) continue;
-    if (Math.abs(cand.length - w.length) > 2) continue;
-    if (cand[0] !== w[0] && cand.length !== w.length) continue;
-    const d = boundedEdit(w, cand, 2);
-    if (d > 0 && d <= 2) out.push({ word: cand, prior: EDIT_WEIGHT });
-    if (out.length >= MAX_CANDIDATES) break;
-  }
-  return out;
-}
-
 function boundedEdit(a, b, max) {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -104,11 +100,24 @@ function boundedEdit(a, b, max) {
   return prev[b.length];
 }
 
+function editDistanceCandidates(word) {
+  const w = word.toLowerCase();
+  const out = [];
+  for (const [cand] of VOCAB_IDS) {
+    if (cand === w) continue;
+    if (Math.abs(cand.length - w.length) > 2) continue;
+    if (cand[0] !== w[0] && cand.length !== w.length) continue;
+    const d = boundedEdit(w, cand, 2);
+    if (d > 0 && d <= 2) out.push({ word: cand, prior: EDIT_WEIGHT });
+    if (out.length >= MAX_CANDIDATES) break;
+  }
+  return out;
+}
+
 function coocNeighbours(word) {
   const w = word.toLowerCase();
   const entry = COOC[w];
   if (!entry) return [];
-  // entry is [[word, count], ...] sorted desc by count
   return entry
     .filter(([cand]) => cand !== w && VOCAB_IDS.has(cand))
     .slice(0, MAX_CANDIDATES)
@@ -117,12 +126,11 @@ function coocNeighbours(word) {
 
 export function generateCandidates(typedWord) {
   const seen = new Map();
-  for (const c of editDistance1Or2(typedWord)) {
+  for (const c of editDistanceCandidates(typedWord)) {
     if (!seen.has(c.word)) seen.set(c.word, { ...c });
   }
   for (const c of coocNeighbours(typedWord)) {
     if (seen.has(c.word)) {
-      // prefer the higher prior when a word appears in both sources
       if (c.prior > seen.get(c.word).prior) seen.set(c.word, { ...c });
     } else {
       seen.set(c.word, { ...c });
