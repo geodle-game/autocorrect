@@ -1,3 +1,4 @@
+
 name: train-base
 on:
   workflow_dispatch:
@@ -21,7 +22,7 @@ on:
         options: ["false", "true"]
       chain:
         description: "Chain ping-training after success"
-        default: "true"
+        default: "false"
         type: choice
         options: ["true", "false"]
 permissions:
@@ -93,11 +94,20 @@ jobs:
           ls -lh weights.json vocab.json train/data.jsonl
           python -c "import json; w=json.load(open('weights.json')); print('params:', len(w['E'])*len(w['E'][0]))"
 
+      - name: Stage web artifacts
+        run: |
+          mkdir -p web
+          cp weights.json vocab.json web/
+          if [ -f cooc.json ]; then cp cooc.json web/; fi
+          ls -lh web/
+
       - name: Commit artifacts
         run: |
           git config user.name "ci-bot"
           git config user.email "ci@users.noreply.github.com"
           git add weights.json vocab.json
+          git add web/weights.json web/vocab.json
+          if [ -f web/cooc.json ]; then git add web/cooc.json; fi
           git diff --cached --quiet || git commit -m "chore: retrain base (seed=${{ inputs.seed }}, epochs=${{ inputs.epochs }})"
           git push
 
