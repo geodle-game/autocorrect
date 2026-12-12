@@ -5,8 +5,12 @@ export const EMBED_DIM = 16;
 export const VOCAB_SIZE = 4096;
 const COOC_WEIGHT = 0.35;
 const EDIT_WEIGHT = 0.10;
-const SCORE_THRESHOLD = 0.0;
+const SCORE_THRESHOLD = 0.15;   // was 0.0 — raise to stop "hello→help"
 const MAX_CANDIDATES = 40;
+const COMMON_WORD_RANK = 1000;  // top-N frequent words are never "typos"
+
+// Build a set of the most common words so we can skip them entirely.
+let COMMON_WORDS = null;
 
 export function fnv1a(str) {
   let h = 0x811c9dc5;
@@ -54,7 +58,13 @@ export async function loadModel(weightsUrl, vocabUrl, coocUrl) {
   if (WEIGHTS.embed_dim !== EMBED_DIM || WEIGHTS.vocab_size !== VOCAB_SIZE) {
     throw new Error(`weights dims mismatch: got ${WEIGHTS.embed_dim}/${WEIGHTS.vocab_size}, expected ${EMBED_DIM}/${VOCAB_SIZE}`);
   }
-  VOCAB_IDS = new Map(Object.entries(VOCAB).map(([w, id]) => [w, id]));
+
+  // vocab is {word: id}; ids are assigned by frequency in build_vocab,
+  // so the words with the smallest ids are the most common.
+  const entries = Object.entries(VOCAB).sort((a, b) => a[1] - b[1]);
+  COMMON_WORDS = new Set(entries.slice(0, COMMON_WORD_RANK).map(([w]) => w));
+
+  VOCAB_IDS = new Map(entries.map(([w, id]) => [w, id]));
   return { params: WEIGHTS.E.length * EMBED_DIM, vocab: VOCAB_IDS.size, cooc: Object.keys(COOC).length };
 }
 
@@ -100,15 +110,15 @@ function boundedEdit(a, b, max) {
   return prev[b.length];
 }
 
-function editDistanceCandidates(word) {
+function editDistanceCandidates(word, maxDist = 2) {
   const w = word.toLowerCase();
   const out = [];
   for (const [cand] of VOCAB_IDS) {
     if (cand === w) continue;
-    if (Math.abs(cand.length - w.length) > 2) continue;
+    if (Math.abs(cand.length - w.length) > maxDist) continue;
     if (cand[0] !== w[0] && cand.length !== w.length) continue;
-    const d = boundedEdit(w, cand, 2);
-    if (d > 0 && d <= 2) out.push({ word: cand, prior: EDIT_WEIGHT });
+    const d = boundedEdit(w, cand, maxDist);
+    if (d > 0 && d <= maxDist) out.push({ word: cand, prior: EDIT_WEIGHT, dist: d });
     if (out.length >= MAX_CANDIDATES) break;
   }
   return out;
@@ -121,36 +131,59 @@ function coocNeighbours(word) {
   return entry
     .filter(([cand]) => cand !== w && VOCAB_IDS.has(cand))
     .slice(0, MAX_CANDIDATES)
-    .map(([cand]) => ({ word: cand, prior: COOC_WEIGHT }));
+    .map(([cand]) => ({ word: cand, prior: COOC_WEIGHT, dist: null }));
 }
 
-export function generateCandidates(typedWord) {
-  const seen = new Map();
-  for (const c of editDistanceCandidates(typedWord)) {
-    if (!seen.has(c.word)) seen.set(c.word, { ...c });
-  }
-  for (const c of coocNeighbours(typedWord)) {
-    if (seen.has(c.word)) {
-      if (c.prior > seen.get(c.word).prior) seen.set(c.word, { ...c });
+// The gate: decide whether a typed word is worth scoring at all.
+// Returns { consider: bool, reason: string, candidates: [...] }
+export function shouldConsider(typedWord) {
+  const w = typedWord.toLowerCase();
+  if (w.length < 3) return { consider: false, reason: "too short", candidates: [] };
+
+  const inVocab = VOCAB_IDS.has(w);
+  const isCommon = COMMON_WORDS && COMMON_WORDS.has(w);
+
+  // A correctly-typed common word is almost never a typo. Skip it.
+  if (inVocab && isCommon) return { consider: false, reason: "common word", candidates: [] };
+
+  // Generate candidates from both sources.
+  const cands = new Map();
+  for (const c of editDistanceCandidates(w)) cands.set(c.word, c);
+  for (const c of coocNeighbours(w)) {
+    if (cands.has(c.word)) {
+      if (c.prior > cands.get(c.word).prior) cands.set(c.word, c);
     } else {
-      seen.set(c.word, { ...c });
+      cands.set(c.word, c);
     }
   }
-  return Array.from(seen.values()).slice(0, MAX_CANDIDATES);
+
+  // Require at least one close candidate (edit distance 1) OR a co-occurring
+  // neighbour that the model can actually rank against.
+  const list = Array.from(cands.values());
+  const hasClose = list.some(c => c.dist !== null && c.dist <= 1);
+  const hasCooc = list.some(c => c.dist === null);
+  if (!hasClose && !hasCooc) {
+    return { consider: false, reason: "no close candidates", candidates: [] };
+  }
+
+  return { consider: true, reason: inVocab ? "rare word" : "OOV", candidates: list.slice(0, MAX_CANDIDATES) };
 }
 
 export function scoreCorrection(prev, typedWord, next) {
   if (!WEIGHTS) return null;
+
+  const gate = shouldConsider(typedWord);
+  if (!gate.consider) {
+    return { suggestion: null, reason: gate.reason, alternatives: [] };
+  }
+
   const ctx = encodeContext(prev, next);
   const typedVec = embedRow(tokenId(typedWord, VOCAB));
   const typedScore = dot(ctx, typedVec);
 
-  const candidates = generateCandidates(typedWord);
-  if (candidates.length === 0) return { typedScore, suggestion: null, alternatives: [] };
-
   let best = null;
   const alternatives = [];
-  for (const { word, prior } of candidates) {
+  for (const { word, prior } of gate.candidates) {
     const vec = embedRow(tokenId(word, VOCAB));
     const s = dot(ctx, vec) + prior;
     alternatives.push({ word, score: s });
@@ -159,12 +192,18 @@ export function scoreCorrection(prev, typedWord, next) {
   alternatives.sort((a, b) => b.score - a.score);
 
   if (!best || best.score - typedScore < SCORE_THRESHOLD) {
-    return { typedScore, suggestion: null, alternatives: alternatives.slice(0, 5) };
+    return {
+      suggestion: null,
+      reason: best ? `margin too small (${(best.score - typedScore).toFixed(3)})` : "no candidates",
+      typedScore,
+      alternatives: alternatives.slice(0, 5),
+    };
   }
   return {
-    typedScore,
     suggestion: best.word,
     confidence: best.score - typedScore,
+    typedScore,
+    reason: gate.reason,
     alternatives: alternatives.slice(0, 5),
   };
 }
