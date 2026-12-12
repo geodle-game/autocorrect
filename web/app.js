@@ -1,54 +1,102 @@
-// web/app.js — wires core.js + recorder.js into the harness.
-import { Scorer, extract, paramCount } from "../src/core.js";
-import { attachRecorder, exportJSONL, logEvent } from "../src/recorder.js";
+// web/app.js — wires correct.js into the test harness.
+import { loadModel, scoreCorrection } from "../src/correct.js";
 
 const editor = document.getElementById("editor");
 const toggle = document.getElementById("toggle");
 const status = document.getElementById("status");
 const logEl = document.getElementById("log");
+const lastSuggestionEl = document.getElementById("lastSuggestion");
 
-function log(line) {
-  logEl.textContent += line + "\n";
+function log(line, cls = "") {
+  const div = document.createElement("div");
+  if (cls) div.className = cls;
+  div.textContent = line;
+  logEl.appendChild(div);
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-let scorer = null;
+let model = null;
+let lastSuggestion = null;    // { word, start, end, original }
+let suppressed = new Set();   // words rejected in this session
+
 try {
-  const res = await fetch("../weights.json", { cache: "no-store" });
-  if (!res.ok) throw new Error(`weights.json ${res.status}`);
-  scorer = new Scorer(await res.json());
-  status.textContent = `base model loaded — ${paramCount().toLocaleString()} params`;
-  log(`[init] base model loaded (${paramCount()} params)`);
+  const info = await loadModel("../weights.json", "../vocab.json", "../cooc.json");
+  status.textContent = `loaded — ${info.params.toLocaleString()} params, ${info.vocab} vocab, ${info.cooc} cooc keys`;
+  log(`[init] model loaded (${info.params} params)`);
+  model = true;
 } catch (e) {
-  status.textContent = "no weights.json — scoring disabled (record still works)";
+  status.textContent = "model load failed — see log";
   log(`[init] ${e.message}`);
 }
 
-attachRecorder(editor, {
-  enabled: () => toggle.checked,
+function getPrevNext(text, wordStart, wordEnd) {
+  const before = text.slice(0, wordStart).trim();
+  const after = text.slice(wordEnd).trim();
+  const prevWords = before.split(/\s+/).filter(Boolean).slice(-6).join(" ");
+  const nextWords = after.split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+  return [prevWords, nextWords];
+}
+
+function wordAt(text, caret) {
+  let start = caret, end = caret;
+  while (start > 0 && /[A-Za-z']/.test(text[start - 1])) start--;
+  while (end < text.length && /[A-Za-z']/.test(text[end])) end++;
+  if (start === end) return null;
+  return { word: text.slice(start, end), start, end };
+}
+
+// Run on phrase boundary: space or punctuation
+editor.addEventListener("input", () => {
+  if (!toggle.checked || !model) return;
+  const text = editor.value;
+  const caret = editor.selectionStart;
+  const boundary = caret > 0 ? text[caret - 1] : "";
+  if (!/[ .,!?;:]/.test(boundary)) return;
+
+  // find the word that just ended
+  const w = wordAt(text, caret - 1);
+  if (!w || w.word.length < 2) return;
+  if (suppressed.has(w.word.toLowerCase())) return;
+
+  const [prev, next] = getPrevNext(text, w.start, w.end);
+  const result = scoreCorrection(prev, w.word, next);
+  if (!result || !result.suggestion) {
+    lastSuggestionEl.textContent = `"${w.word}" → no suggestion (typed=${result?.typedScore?.toFixed(2) ?? "?"})`;
+    return;
+  }
+
+  lastSuggestion = {
+    original: w.word, suggestion: result.suggestion,
+    start: w.start, end: w.end,
+    confidence: result.confidence,
+  };
+  lastSuggestionEl.textContent =
+    `"${w.word}" → "${result.suggestion}" (conf ${result.confidence.toFixed(2)})`;
+
+  // highlight the word so you can see what it would change
+  editor.setSelectionRange(w.start, w.end);
 });
 
-// Demo scoring on phrase boundary: score a sample correction every time the
-// user types a space. This is a harness for eyeballing the base model, not
-// the real replacement loop (that comes with the add-on).
-editor.addEventListener("input", async () => {
-  if (!toggle.checked || !scorer) return;
-  const v = editor.value;
-  const caret = editor.selectionStart;
-  if (caret === 0 || v[caret - 1] !== " ") return;
-
-  const before = v.slice(0, caret).trimEnd();
-  const words = before.split(/\s+/);
-  const prevWord = words.at(-2) || "";
-  const lastWord = words.at(-1) || "";
-  const from = lastWord;
-  const to = lastWord; // placeholder: real candidates come from the add-on
-  const x = extract({ prevWord, from, to, app: "harness", fieldType: "textarea" });
-  const p = scorer.forward(x);
-  const line = `[score] prev="${prevWord}" word="${lastWord}" p=${p.toFixed(3)}`;
-  log(line);
-  await logEvent({ app: "harness", fieldType: "textarea", event: "suggestion_shown",
-                   textBefore: before, textAfter: before, suggestionText: to });
+// Accept / reject on a key:
+//   Enter = accept suggestion
+//   Esc   = reject suggestion (suppress this word for the session)
+editor.addEventListener("keydown", (e) => {
+  if (!lastSuggestion) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    const { start, end, suggestion, original, confidence } = lastSuggestion;
+    editor.value = editor.value.slice(0, start) + suggestion + editor.value.slice(end);
+    editor.setSelectionRange(start + suggestion.length, start + suggestion.length);
+    log(`[accept] "${original}" → "${suggestion}" (conf ${confidence.toFixed(2)})`, "accepted");
+    lastSuggestion = null;
+    lastSuggestionEl.textContent = "";
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    suppressed.add(lastSuggestion.original.toLowerCase());
+    log(`[reject] "${lastSuggestion.original}" (suppressed for session)`, "rejected");
+    lastSuggestion = null;
+    lastSuggestionEl.textContent = "";
+  }
 });
 
 toggle.addEventListener("change", () => {
@@ -56,14 +104,13 @@ toggle.addEventListener("change", () => {
   log(`[toggle] ${toggle.checked ? "ON" : "OFF"}`);
 });
 
-document.getElementById("export").addEventListener("click", async () => {
-  const jsonl = await exportJSONL();
-  const blob = new Blob([jsonl], { type: "application/x-ndjson" });
+document.getElementById("export").addEventListener("click", () => {
+  const text = logEl.textContent;
+  const blob = new Blob([text], { type: "text/plain" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `typing-${Date.now()}.jsonl`;
+  a.download = `session-${Date.now()}.log`;
   a.click();
-  log(`[export] ${jsonl.split("\n").filter(Boolean).length} events`);
 });
 
 document.getElementById("clear").addEventListener("click", () => { logEl.textContent = ""; });
